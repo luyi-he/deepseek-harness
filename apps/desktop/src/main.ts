@@ -346,8 +346,11 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
         const loginWindow = new BrowserWindow({
           width: 1000, height: 720, center: true, autoHideMenuBar: true,
           title: '上科大统一身份认证',
-          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'sh-cas-login' },
         })
+        // ShanghaiTech AI: always start from a clean cookie store so a stale
+        // .ASPXAUTH from a previous login can never satisfy the poll below.
+        await loginWindow.webContents.session.clearStorageData({ storages: ['cookies'] })
         await loginWindow.loadURL(url)
         loginWindow.show()
         const poll = setInterval(async () => {
@@ -1680,8 +1683,11 @@ async function main(): Promise<void> {
           const loginWindow = new BrowserWindow({
             width: 1000, height: 720, center: true, autoHideMenuBar: true,
             title: '上科大统一身份认证',
-            webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+            webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'sh-cas-login' },
           })
+          // ShanghaiTech AI: always start from a clean cookie store so a stale
+          // .ASPXAUTH from a previous login can never satisfy the poll below.
+          await loginWindow.webContents.session.clearStorageData({ storages: ['cookies'] })
           await loginWindow.loadURL(casUrl)
           loginWindow.show()
           // Poll for the .ASPXAUTH cookie every 2 seconds, up to 10 minutes.

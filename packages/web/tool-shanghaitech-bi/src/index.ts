@@ -6,7 +6,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, writeFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import z from '@deepseek-ai/schemastery'
@@ -313,14 +313,18 @@ interface DiscoverResult {
   name?: string | undefined
   teacherId?: string | undefined
   idType?: string | undefined
+  /** True when the failure indicates the stored session is no longer valid. */
+  expired?: boolean | undefined
 }
 
 async function discoverUser(config: ResolvedConfig, s: BiSession, signal: AbortSignal): Promise<DiscoverResult> {
   const url = `${config.biBaseURL}/Chart/GetPage`
   const res = await biGet(s, url, signal)
-  if (res.status !== 200) return { ok: false, error: `HTTP ${res.status}` }
+  if (res.status !== 200) return { ok: false, error: `HTTP ${res.status}`, expired: true }
   const html = await res.text()
-  if (html.includes('Server Error')) return { ok: false, error: 'BI Server Error' }
+  if (html.includes('Server Error')) return { ok: false, error: 'BI Server Error', expired: true }
+  // A redirect to the CAS login page means the stored session is no longer valid.
+  if (html.includes('authserver/login') || html.includes('ids.shanghaitech.edu.cn')) return { ok: false, error: 'BI 登录页返回，会话已过期', expired: true }
   let name: string | undefined
   let m = />([\u4e00-\u9fa5]{2,4})<\/span>\s*(?:<[^>]+>\s*)*管理/.exec(html)
   if (m?.[1] !== undefined) name = m[1]
@@ -480,6 +484,11 @@ async function restoreFromCookieFile(): Promise<boolean> {
   }
 }
 
+/** Delete the persisted cookie file (used when the stored session is found to be expired). */
+async function deleteCookieFile(): Promise<void> {
+  try { await unlink(COOKIES_PATH) } catch { /* already gone */ }
+}
+
 // Tool registration
 // ---------------------------------------------------------------------------
 
@@ -594,6 +603,14 @@ export function apply(ctx: Context, config: Config): void {
       async execute(args, exec) {
         if (!isLoggedIn(session)) await restoreFromCookieFile()
         const me = await discoverUser(resolved, session, exec.signal)
+        if (!me.ok && me.expired === true) {
+          session.cookies = []
+          session.userName = undefined
+          session.userId = undefined
+          session.userType = undefined
+          await deleteCookieFile()
+          return { ok: false, error: '登录已过期，请点击左下角「登录上海科技大学统一身份认证」重新登录后再查询。' } as never
+        }
         session.userName = me.name
         session.userId = me.teacherId
         session.userType = me.idType === 'teacher' ? 'teacher' : me.idType === 'student' ? 'student' : 'unknown'
@@ -688,13 +705,15 @@ export function apply(ctx: Context, config: Config): void {
         additionalProperties: false,
         properties: {
           loggedIn: { type: 'boolean', required: true },
+          expired: { type: 'boolean' },
           name: { type: 'string' },
           userId: { type: 'string' },
           idType: { type: 'string' },
         },
       },
       render: (_args, value) => {
-        const data = value as { loggedIn: boolean; name?: string; userId?: string; idType?: string }
+        const data = value as { loggedIn: boolean; expired?: boolean; name?: string; userId?: string; idType?: string }
+        if (data.expired === true) return [{ type: 'text', text: '登录已过期。请点击左下角「登录上科大统一身份认证」重新登录。' }]
         if (!data.loggedIn) return [{ type: 'text', text: 'BI 未登录。请点击左下角「登录上科大统一身份认证」完成登录。' }]
         const who = [data.name, data.userId, data.idType].filter(x => x !== undefined).join(' / ')
         return [{ type: 'text', text: `BI 已登录：${who}` }]
@@ -712,6 +731,16 @@ export function apply(ctx: Context, config: Config): void {
             session.userName = me.name
             session.userId = me.teacherId
             session.userType = me.idType === 'teacher' ? 'teacher' : me.idType === 'student' ? 'student' : 'unknown'
+          } else if (me.expired === true) {
+            // Stored cookies are no longer accepted by BI: clear everything so the
+            // user is prompted to sign in again instead of seeing stale identity data.
+            session.cookies = []
+            session.userName = undefined
+            session.userId = undefined
+            session.userType = undefined
+            await deleteCookieFile()
+            result.expired = true
+            result.loggedIn = false
           }
         } catch { /* identity discovery is best-effort */ }
       }

@@ -1,0 +1,21 @@
+name: Restore from bundle
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download bundle
+        run: |
+          curl -L -o bundle.bundle "https://github.com/luyi-he/shanghaitech-ai/releases/download/v0.4.0-rc.1-bundle/shanghaitech-ai.bundle"
+      - name: Unbundle and push
+        run: |
+          git clone bundle.bundle restored-repo
+          cd restored-repo
+          git checkout shanghaitech-ai
+          git config user.name "luyi-he"
+          git config user.email "luyi-he@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/luyi-he/shanghaitech-ai.git"
+          git push origin shanghaitech-ai --force
