@@ -1,3 +1,4 @@
+
 /** Operations available to the isolated native welcome renderer. */
 
 import type { AccountView, SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
@@ -73,6 +74,7 @@ export interface WelcomeAuthentication {
  * @param authentication - current account and independently stored API-key facts.
  * @returns true only when neither authentication route is configured.
  */
-export function needsWelcome(authentication: WelcomeAuthentication): boolean {
-  return !authentication.loggedIn && !authentication.hasApiKey
+export function needsWelcome(_authentication: WelcomeAuthentication): boolean {
+  // ShanghaiTech AI: show the welcome gate until the user has completed CAS login.
+  return true
 }

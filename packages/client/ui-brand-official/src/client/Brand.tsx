@@ -1,19 +1,17 @@
-import { BrandWordmark, FishLogo } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SidebarBrandMarkOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
 
 /**
- * Render the official mark with the presentation requested by its host surface.
- * @param props - Host-supplied mark presentation.
- * @returns the official whale mark.
+ * Render the ShanghaiTech AI sidebar brand as a styled text label.
+ * Replaces the DeepSeek wordmark SVG for the school distribution.
  */
 export function OfficialBrandMark({ size }: SidebarBrandMarkOwnerProps) {
-  return <FishLogo size={size} />
+  return (
+    <span style={{ fontSize: Math.max(12, size * 0.6), fontWeight: 700, letterSpacing: '0.02em', whiteSpace: 'nowrap' }}>
+      ShanghaiTech AI
+    </span>
+  )
 }
 
-/**
- * Render the official name artwork without its independently slotted mark.
- * @returns the official name wordmark.
- */
 export function OfficialBrandName() {
-  return <BrandWordmark includeMark={false} />
+  return <span style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>ShanghaiTech AI</span>
 }

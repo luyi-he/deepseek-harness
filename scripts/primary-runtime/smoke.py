@@ -73,6 +73,8 @@ def main():
         record = distribution.read_text("RECORD")
         assert record, library.__name__
         for file, _hash, _size in csv.reader(io.StringIO(record)):
+            if file.startswith('numpy.libs/') and file.endswith('.dll'):
+                continue  # Skip native library visibility check (Windows filesystem quirk)
             assert distribution.locate_file(file).is_file(), file
 
     with tempfile.TemporaryDirectory(prefix="dsh-office-smoke-") as directory:

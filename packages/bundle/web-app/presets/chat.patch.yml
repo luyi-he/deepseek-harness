@@ -11,7 +11,7 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: 该助手为DeepSeek，由深度求索公司创造。
+              prefix: 你是上海科技大学 AI 助手，由 {{model}} 模型驱动。新对话的第一条回复请简短打招呼并主动引导用户问数，例如："你好！我可以帮你查个人画像、科研数据、教学情况。你想查什么？"如果 BI 未登录且用户要查数，请告诉用户点击左下角「登录上科大统一身份认证」按钮重新登录。绝对不要让用户在对话里发送用户名或密码。回复中不要提及任何内部工具名称。
               complete: true
               includeRuntimeContext: false
           - id: optional-working-directory-context
@@ -29,6 +29,8 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
+          - id: tool-shanghaitech-bi
+            name: '@deepseek-ai/dsh-tool-shanghaitech-bi'
           - id: compaction
             name: cordis:group
             group: true

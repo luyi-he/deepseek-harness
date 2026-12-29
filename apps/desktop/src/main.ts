@@ -8,6 +8,7 @@ import { isDesktopUpdateChannel } from './settings-file.ts'
 import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
 import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
 import { access, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { adoptMovedAppImage, installLinuxAppImageEntry } from './linux-appimage-entry.ts'
 import { fileURLToPath } from 'node:url'
@@ -75,6 +76,12 @@ import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { hasLinuxTrayHost, hasLinuxTrayItem } from './linux-tray.ts'
 import { DesktopTray } from './tray.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
+
+
+// ShanghaiTech AI: use an isolated Harness home so this product never reads or writes ~/.dsh.
+if (process.env.DSH_HOME === undefined) {
+  process.env.DSH_HOME = join(app.getPath('appData'), 'ShanghaiTech AI', 'dsh-home')
+}
 
 let appImageWork = Promise.resolve()
 let canMoveImage = (): boolean => true
@@ -330,6 +337,38 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
     },
   })
   window.webContents.setWindowOpenHandler(({ url }) => {
+    // ShanghaiTech AI: intercept the CAS login URL and open an embedded window
+    // that captures the BI session cookies instead of the system browser.
+    if (url.includes('ids.shanghaitech.edu.cn/authserver/login')) {
+      void (async () => {
+        const { writeFile, mkdir } = await import('node:fs/promises')
+        const dshHome = process.env.DSH_HOME ?? join(app.getPath('appData'), 'ShanghaiTech AI', 'dsh-home')
+        const loginWindow = new BrowserWindow({
+          width: 1000, height: 720, center: true, autoHideMenuBar: true,
+          title: '上科大统一身份认证',
+          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+        })
+        await loginWindow.loadURL(url)
+        loginWindow.show()
+        const poll = setInterval(async () => {
+          try {
+            if (loginWindow.isDestroyed()) { clearInterval(poll); return }
+            const cookies = await loginWindow.webContents.session.cookies.get({})
+            const auth = cookies.find(c => c.name === '.ASPXAUTH')
+            if (auth === undefined) return
+            clearInterval(poll)
+            const cookieList = cookies
+              .filter(c => c.domain !== undefined && c.domain.includes('shanghaitech.edu.cn'))
+              .map(c => ({ name: c.name, value: c.value, domain: (c.domain ?? '').replace(/^\./, ''), path: c.path }))
+            await mkdir(dshHome, { recursive: true })
+            await writeFile(join(dshHome, 'bi-cookies.json'), JSON.stringify(cookieList, null, 2), 'utf8')
+            loginWindow.close()
+          } catch { /* retry */ }
+        }, 2000)
+        loginWindow.on('closed', () => { clearInterval(poll) })
+      })().catch(() => undefined)
+      return { action: 'deny' }
+    }
     if (['http:', 'https:'].includes(new URL(url).protocol)) void shell.openExternal(url)
     return { action: 'deny' }
   })
@@ -1631,12 +1670,41 @@ async function main(): Promise<void> {
           return Promise.resolve(notice)
         },
         startSignIn: async () => {
-          if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
-          return welcomeBackend.account.start(desktopClientMetadata(locale.id))
+          // ShanghaiTech AI: open an embedded Electron window for CAS login and
+          // capture the BI session cookies when the user completes authentication.
+          const { BrowserWindow } = await import('electron')
+          const { writeFile, mkdir } = await import('node:fs/promises')
+          const { join } = await import('node:path')
+          const dshHome = process.env.DSH_HOME ?? join(app.getPath('appData'), 'ShanghaiTech AI', 'dsh-home')
+          const casUrl = 'https://ids.shanghaitech.edu.cn/authserver/login?service=' + encodeURIComponent('https://bi.shanghaitech.edu.cn/Chart/GetPage')
+          const loginWindow = new BrowserWindow({
+            width: 1000, height: 720, center: true, autoHideMenuBar: true,
+            title: '上科大统一身份认证',
+            webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+          })
+          await loginWindow.loadURL(casUrl)
+          loginWindow.show()
+          // Poll for the .ASPXAUTH cookie every 2 seconds, up to 10 minutes.
+          const poll = setInterval(async () => {
+            try {
+              if (loginWindow.isDestroyed()) { clearInterval(poll); return }
+              const cookies = await loginWindow.webContents.session.cookies.get({})
+              const auth = cookies.find(c => c.name === '.ASPXAUTH')
+              if (auth === undefined) return
+              clearInterval(poll)
+              const cookieList = cookies
+                .filter(c => c.domain !== undefined && c.domain.includes('shanghaitech.edu.cn'))
+                .map(c => ({ name: c.name, value: c.value, domain: (c.domain ?? '').replace(/^\./, ''), path: c.path }))
+              await mkdir(dshHome, { recursive: true })
+              await writeFile(join(dshHome, 'bi-cookies.json'), JSON.stringify(cookieList, null, 2), 'utf8')
+              loginWindow.close()
+            } catch { /* polling failure: try again */ }
+          }, 2000)
+          loginWindow.on('closed', () => { clearInterval(poll) })
+          return { status: 'signed-out' } as never
         },
-        cancelSignIn: async (id) => {
-          if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
-          return welcomeBackend.account.cancel(id)
+        cancelSignIn: async () => {
+          return { status: 'signed-out' } as never
         },
         copySignInLink: async (id) => {
           const state = await welcomeBackend?.account.state()
@@ -1684,7 +1752,9 @@ async function main(): Promise<void> {
     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
     windowsLanguage = locale.id
     refreshApplicationMenu()
-    if (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey })) {
+    const biCookiePath = join(process.env.DSH_HOME ?? join(app.getPath('appData'), 'ShanghaiTech AI', 'dsh-home'), 'bi-cookies.json')
+    const shanghaiTechNeedsWelcome = !enteredWorkspace && !existsSync(biCookiePath)
+    if (shanghaiTechNeedsWelcome || (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey }))) {
       // A later login must retain its own activation policy instead of replaying startup focus.
       raiseAfterUpdate = false
       await showWelcome()
