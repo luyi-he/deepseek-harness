@@ -120,6 +120,25 @@ async function captureGenAiToken(): Promise<void> {
   genaiWindow.on('closed', () => clearTimeout(giveUp))
 }
 
+/**
+ * Capture the credentials typed into the CAS login form and store them for
+ * the host-side programmatic login fallback.
+ */
+async function captureTypedCredentials(loginWindow: BrowserWindow): Promise<void> {
+  const { writeFile, mkdir } = await import('node:fs/promises')
+  const dshHome = process.env.DSH_HOME ?? join(app.getPath('appData'), 'ShanghaiTech AI', 'dsh-home')
+  try {
+    const creds = await loginWindow.webContents.executeJavaScript(
+      '(() => { try { return { username: document.getElementById("username")?.value ?? "", password: document.getElementById("password")?.value ?? "" } } catch { return null } })()',
+      true,
+    ) as { username?: string; password?: string } | null
+    if (creds === null || typeof creds.username !== 'string' || typeof creds.password !== 'string'
+      || creds.username.length === 0 || creds.password.length === 0) return
+    await mkdir(dshHome, { recursive: true })
+    await writeFile(join(dshHome, 'bi-credentials.json'), JSON.stringify({ username: creds.username, password: creds.password }, null, 2), 'utf8')
+  } catch { /* credential capture is best-effort */ }
+}
+
 let appImageWork = Promise.resolve()
 let canMoveImage = (): boolean => true
 
@@ -408,7 +427,9 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
               .map(c => ({ name: c.name, value: c.value, domain: (c.domain ?? '').replace(/^\./, ''), path: c.path }))
             await mkdir(dshHome, { recursive: true })
             await writeFile(join(dshHome, 'bi-cookies.json'), JSON.stringify(cookieList, null, 2), 'utf8')
-            // ShanghaiTech AI: capture the GenAI JWT through the same CAS session.
+            // ShanghaiTech AI: capture the GenAI JWT through the same CAS session,
+            // plus the typed credentials for the host-side programmatic login.
+            await captureTypedCredentials(loginWindow).catch(() => undefined)
             void captureGenAiToken().catch(() => undefined)
             loginWindow.close()
           } catch { /* retry */ }
@@ -1754,7 +1775,9 @@ async function main(): Promise<void> {
                 .map(c => ({ name: c.name, value: c.value, domain: (c.domain ?? '').replace(/^\./, ''), path: c.path }))
               await mkdir(dshHome, { recursive: true })
               await writeFile(join(dshHome, 'bi-cookies.json'), JSON.stringify(cookieList, null, 2), 'utf8')
-              // ShanghaiTech AI: capture the GenAI JWT through the same CAS session.
+              // ShanghaiTech AI: capture the GenAI JWT through the same CAS session,
+              // plus the typed credentials for the host-side programmatic login.
+              await captureTypedCredentials(loginWindow).catch(() => undefined)
               void captureGenAiToken().catch(() => undefined)
               loginWindow.close()
             } catch { /* polling failure: try again */ }

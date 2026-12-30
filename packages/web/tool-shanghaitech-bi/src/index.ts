@@ -499,6 +499,46 @@ async function deleteCookieFile(): Promise<void> {
   try { await unlink(COOKIES_PATH) } catch { /* already gone */ }
 }
 
+/** Append one diagnostic line to dsh-home/login-debug.log (best-effort). */
+async function logDebug(line: string): Promise<void> {
+  try {
+    const path = join(process.env.DSH_HOME ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'ShanghaiTech AI', 'dsh-home'), 'login-debug.log')
+    await writeFile(path, `${new Date().toISOString()} ${line}\n`, { flag: 'a' })
+  } catch { /* logging is best-effort */ }
+}
+
+/**
+ * Walk the GenAI OAuth flow with the current session cookies (which include
+ * the CAS SSO ticket after a successful casLogin) and persist the JWT.
+ */
+async function genAiOAuth(s: BiSession): Promise<boolean> {
+  const oauthUrl = 'https://ids.shanghaitech.edu.cn/authserver/oauth2.0/authorize?response_type=code'
+    + `&redirect_uri=${encodeURIComponent('https://genai.shanghaitech.edu.cn/htk/oauth/callback')}`
+    + '&client_id=1220420163271622656'
+  try {
+    let currentUrl = oauthUrl
+    for (let hop = 0; hop < 10; hop++) {
+      const res = await biGet(s, currentUrl, new AbortController().signal)
+      const location = res.headers.get('location')
+      if (location === null) {
+        await logDebug(`genai-oauth: no more redirects, final=${currentUrl.slice(0, 120)}`)
+        return false
+      }
+      const nextUrl = new URL(location, currentUrl).toString()
+      const match = /[?&]token=([^&#]+)/.exec(nextUrl)
+      if (match?.[1] !== undefined) {
+        await writeFile(GENAI_TOKEN_PATH, JSON.stringify({ token: match[1] }, null, 2), 'utf8')
+        await logDebug('genai-oauth: token captured OK')
+        return true
+      }
+      currentUrl = nextUrl
+    }
+    return false
+  } catch (error) {
+    await logDebug(`genai-oauth: error ${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
 // ---------------------------------------------------------------------------
 // GenAI platform provider provisioning
 // ---------------------------------------------------------------------------
@@ -916,15 +956,28 @@ export function apply(ctx: Context, config: Config): void {
             session.userId = me.teacherId
             session.userType = me.idType === 'teacher' ? 'teacher' : me.idType === 'student' ? 'student' : 'unknown'
           } else if (me.expired === true) {
-            // Stored cookies are no longer accepted by BI: clear everything so the
-            // user is prompted to sign in again instead of seeing stale identity data.
-            session.cookies = []
-            session.userName = undefined
-            session.userId = undefined
-            session.userType = undefined
-            await deleteCookieFile()
-            result.expired = true
-            result.loggedIn = false
+            // Transient failures look identical to expiry; retry once before
+            // tearing the session down so a hiccup never logs the user out.
+            await new Promise((resolve) => { setTimeout(resolve, 5_000) })
+            const retry = await discoverUser(resolved, session, exec.signal)
+            if (retry.ok || retry.expired !== true) {
+              if (retry.ok) {
+                session.userName = retry.name
+                session.userId = retry.teacherId
+                session.userType = retry.idType === 'teacher' ? 'teacher' : retry.idType === 'student' ? 'student' : 'unknown'
+              }
+            } else {
+              // Stored cookies are no longer accepted by BI: clear everything so the
+              // user is prompted to sign in again instead of seeing stale identity data.
+              session.cookies = []
+              session.userName = undefined
+              session.userId = undefined
+              session.userType = undefined
+              await deleteCookieFile()
+              result.expired = true
+              result.loggedIn = false
+              await logDebug(`expired: cleared session after retry (first error: ${String(me.error)})`)
+            }
           }
         } catch { /* identity discovery is best-effort */ }
       }
@@ -991,6 +1044,13 @@ export function apply(ctx: Context, config: Config): void {
             session.userType = me.idType === 'teacher' ? 'teacher' : me.idType === 'student' ? 'student' : 'unknown'
           }
           ctx.logger.info('shanghaitech-bi: auto-login succeeded as %s', creds.username)
+          ctx.logger.info('shanghaitech-bi: auto-login succeeded as %s', creds.username)
+          // Same CAS SSO session also authorises the GenAI platform.
+          if (await genAiOAuth(session)) {
+            // Token landed; provider provisioning will pick it up via the watcher.
+          } else {
+            ctx.logger.warn('shanghaitech-bi: genai oauth did not yield a token')
+          }
         } else {
           ctx.logger.warn('shanghaitech-bi: auto-login failed: %s', r.error)
         }
