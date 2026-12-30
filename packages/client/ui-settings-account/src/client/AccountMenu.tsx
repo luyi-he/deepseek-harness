@@ -52,7 +52,7 @@ export function AccountMenu({
     finally { setBusy(false) }
   }, [hasRunningAccountTasks])
   // The plugin's start publishes `loginFailed` before it rejects, so the dialog owns the report.
-  const beginSignIn = useCallback((): void => { setOpen(false); window.open('https://ids.shanghaitech.edu.cn/authserver/login?service=' + encodeURIComponent('https://bi.shanghaitech.edu.cn/Chart/GetPage'), '_blank') }, [])
+  const beginSignIn = useCallback((): void => { setOpen(false); window.open('https://ids.shanghaitech.edu.cn/authserver/login?service=' + encodeURIComponent('https://bi.shanghaitech.edu.cn/ShenFenRenZheng/Index'), '_blank') }, [])
   const closeMenu = useCallback((): void => { setOpen(false) }, [])
   const selectMenuItem = useCallback((id: string): void => {
     if (id === 'settings') { setOpen(false); trigger.current?.focus(); openSettings() }

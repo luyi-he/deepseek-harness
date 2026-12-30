@@ -1405,3 +1405,24 @@ select.input {
     grid-column: 1 / -1;
   }
 }
+
+/* ShanghaiTech AI: school-account banner card. */
+.schoolAccountCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border-subtle, rgba(128, 128, 128, 0.25));
+  border-radius: 12px;
+}
+
+.schoolAccountHead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.schoolAccountHead > button {
+  margin-left: auto;
+}

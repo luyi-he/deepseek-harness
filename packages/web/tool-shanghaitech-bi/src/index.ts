@@ -6,6 +6,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { watch } from 'node:fs'
 import { readFile, writeFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -52,6 +53,15 @@ type ResolvedConfig = Required<Config>
 
 /** Path of the persisted BI credentials file. */
 const CREDENTIALS_PATH = join(process.env.DSH_HOME ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'ShanghaiTech AI', 'dsh-home'), 'bi-credentials.json')
+
+/** Path of the GenAI platform JWT captured by the desktop login window. */
+const GENAI_TOKEN_PATH = join(process.env.DSH_HOME ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'ShanghaiTech AI', 'dsh-home'), 'genai-token.json')
+/** GenAI management API base (cookie-authenticated JSON endpoints). */
+const GENAI_BASE = 'https://genai.shanghaitech.edu.cn'
+/** GenAI OpenAI-compatible chat endpoint handed to the provider route. */
+const GENAI_API_BASE = 'https://genaiapi.shanghaitech.edu.cn/api/v1/start'
+/** Manifest of already-provisioned routes (masked keys) to skip redundant writes. */
+const GENAI_PROVIDERS_PATH = join(process.env.DSH_HOME ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'ShanghaiTech AI', 'dsh-home'), 'genai-providers.json')
 /** Path of the persisted BI cookies file (written by the welcome window after CAS login). */
 const COOKIES_PATH = join(process.env.DSH_HOME ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'ShanghaiTech AI', 'dsh-home'), 'bi-cookies.json')
 
@@ -489,6 +499,147 @@ async function deleteCookieFile(): Promise<void> {
   try { await unlink(COOKIES_PATH) } catch { /* already gone */ }
 }
 
+// ---------------------------------------------------------------------------
+// GenAI platform provider provisioning
+// ---------------------------------------------------------------------------
+
+/** One enabled API key row from the GenAI management API. */
+interface GenAiKeyRecord {
+  appKey?: unknown
+  modelAiType?: unknown
+  status?: unknown
+  quota?: unknown
+  usedQuota?: unknown
+  remainingQuota?: unknown
+}
+
+/** Loose views of the settings and credential seams, resolved at runtime. */
+interface SettingsFormsLike {
+  update(ns: string, patch: object, expectedRevision?: number): Promise<void>
+}
+interface CredentialProviderLike {
+  set(ref: string, value: string): Promise<void>
+}
+
+/** The model identifier the GenAI gateway expects for one key. */
+function genAiGatewayModel(modelAiType: string): string {
+  return modelAiType.toLowerCase().startsWith('glm') ? 'glm-chat' : modelAiType
+}
+
+/** Route id usable as a settings key: lowercase hyphenated, letter-led. */
+function genAiRouteId(modelAiType: string): string {
+  const stem = modelAiType.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  return stem.length === 0 || /^[0-9]/.test(stem) ? `genai-${stem || 'model'}` : `genai-${stem}`
+}
+
+/** Credential reference name for one GenAI route. */
+function genAiCredentialRef(routeId: string): string {
+  return `GENAI_${routeId.replace(/-/g, '_').toUpperCase()}_API_KEY`
+}
+
+/**
+ * Fetch the account’s enabled GenAI keys and register one provider route per
+ * model through the settings and credential seams. A missing or dead token
+ * skips silently; existing routes with the same key are left untouched.
+ */
+interface GenAiLogger {
+  info(message: string, ...args: unknown[]): void
+  warn(message: string, ...args: unknown[]): void
+}
+
+async function configureGenAiProviders(ctx: Context, logger: GenAiLogger): Promise<void> {
+  const settings = (ctx as unknown as { settings?: SettingsFormsLike }).settings
+  const credentials = (ctx as unknown as { credentials?: CredentialProviderLike }).credentials
+  if (settings === undefined || credentials === undefined) {
+    logger.warn('genai: settings or credentials service unavailable; skipping provider provisioning')
+    return
+  }
+  let token: string
+  try {
+    const raw = await readFile(GENAI_TOKEN_PATH, 'utf8')
+    const parsed = JSON.parse(raw) as { token?: unknown }
+    token = typeof parsed.token === 'string' && parsed.token.length > 0 ? parsed.token : ''
+  } catch {
+    return // No GenAI token captured: the login window flow did not produce one.
+  }
+  if (token.length === 0) return
+  let records: GenAiKeyRecord[]
+  try {
+    const res = await fetch(`${GENAI_BASE}/htk/ai-third-price/list?pageNo=1&pageSize=200`, {
+      headers: { 'X-Access-Token': token, 'User-Agent': USER_AGENT },
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (!res.ok) {
+      logger.warn('genai: key list HTTP %d; skipping provider provisioning', res.status)
+      return
+    }
+    const body = await res.json() as { result?: { records?: GenAiKeyRecord[] } }
+    records = body.result?.records ?? []
+  } catch (error) {
+    logger.warn('genai: key list fetch failed: %o', error)
+    return
+  }
+  // One route per model; when several keys share a model, prefer the largest remaining quota.
+  const best = new Map<string, { record: GenAiKeyRecord; remaining: number }>()
+  for (const record of records) {
+    if (String(record.status ?? '') !== '1') continue
+    const appKey = typeof record.appKey === 'string' ? record.appKey : ''
+    const modelAiType = typeof record.modelAiType === 'string' ? record.modelAiType : ''
+    if (appKey.length === 0 || modelAiType.length === 0) continue
+    const quota = typeof record.quota === 'number' ? record.quota : 0
+    const used = typeof record.usedQuota === 'number' ? record.usedQuota : 0
+    const remaining = typeof record.remainingQuota === 'number' ? record.remainingQuota : quota - used
+    const existing = best.get(modelAiType)
+    if (existing === undefined || remaining > existing.remaining) best.set(modelAiType, { record, remaining })
+  }
+  if (best.size === 0) {
+    logger.warn('genai: no enabled API keys on the account; skipping provider provisioning')
+    return
+  }
+  // Skip the whole write when every key is unchanged since the last run.
+  const desired: Record<string, string> = {}
+  for (const [modelAiType, { record }] of best) {
+    desired[genAiRouteId(modelAiType)] = String(record.appKey ?? '')
+  }
+  try {
+    const previous = JSON.parse(await readFile(GENAI_PROVIDERS_PATH, 'utf8')) as Record<string, string>
+    const unchanged = Object.keys(desired).length === Object.keys(previous).length
+      && Object.keys(desired).every(route => previous[route] === desired[route])
+    if (unchanged) return
+  } catch { /* first run or unreadable manifest: proceed with writes */ }
+  for (const [modelAiType, { record }] of best) {
+    const appKey = String(record.appKey ?? '')
+    const routeId = genAiRouteId(modelAiType)
+    const credRef = genAiCredentialRef(routeId)
+    const profile = {
+      displayName: `上科大 GenAI ${modelAiType}`,
+      apiKeyEnv: credRef,
+      api: 'openai-completions',
+      baseURL: GENAI_API_BASE,
+      models: [{
+        id: genAiGatewayModel(modelAiType),
+        name: modelAiType,
+        contextWindow: 500_000,
+        input: ['text', 'image'],
+      }],
+    }
+    try {
+      await settings.update('llm-pi-ai', { providers: { [routeId]: profile } })
+      await credentials.set(credRef, appKey)
+      logger.info('genai: provider route %s configured for model %s', routeId, modelAiType)
+    } catch (error) {
+      logger.warn('genai: failed to configure route %s: %o', routeId, error)
+    }
+  }
+  const manifest: Record<string, string> = {}
+  for (const [route, key] of Object.entries(desired)) {
+    manifest[route] = key.length > 12 ? `${key.slice(0, 8)}...${key.slice(-4)}` : key
+  }
+  try {
+    await writeFile(GENAI_PROVIDERS_PATH, JSON.stringify(manifest, null, 2), 'utf8')
+  } catch { /* manifest write is best-effort */ }
+}
+
 // Tool registration
 // ---------------------------------------------------------------------------
 
@@ -758,6 +909,26 @@ export function apply(ctx: Context, config: Config): void {
     text: '你是上海科技大学 AI 助手。如果用户问个人数据或登录状态，必须先调用登录状态检查工具确认当前登录状态，不要根据上下文或历史提示自行断言登录状态。如果未登录，引导用户点击左下角「登录上海科技大学统一身份认证」按钮登录，登录后直接查数。绝对不要让用户在对话里发送用户名或密码。回复中不要提及任何内部工具名称。',
     retirement: 'The ShanghaiTech BI tool is no longer available. Its guidance no longer applies.',
   })
+
+  // GenAI provider provisioning: run once at load, then re-run whenever the
+  // desktop login window refreshes the captured JWT.
+  const genAiLogger = ctx.logger
+  let genAiTimer: ReturnType<typeof setTimeout> | undefined
+  const scheduleGenAi = (delayMs: number): void => {
+    if (genAiTimer !== undefined) clearTimeout(genAiTimer)
+    genAiTimer = setTimeout(() => {
+      genAiTimer = undefined
+      void configureGenAiProviders(ctx, genAiLogger).catch(() => undefined)
+    }, delayMs)
+  }
+  scheduleGenAi(5_000)
+  try {
+    const dshHomeDir = process.env.DSH_HOME ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'ShanghaiTech AI', 'dsh-home')
+    const genAiWatcher = watch(dshHomeDir, (_event, filename) => {
+      if (filename === 'genai-token.json') scheduleGenAi(3_000)
+    })
+    ctx.effect(() => () => { genAiWatcher.close() })
+  } catch { /* directory watch unavailable */ }
 
   // Auto-login at plugin load (fire and forget)
   if (resolved.autoLogin) {

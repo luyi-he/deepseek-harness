@@ -14,6 +14,7 @@ import type { LlmNativeAuth, SettingsNamespaceView } from '@deepseek-ai/dsh-api-
 import type {} from './slot-contract.ts'
 import { AuxiliaryModels, auxiliaryActions } from './AuxiliaryModels.tsx'
 import { CustomProviderCard } from './CustomProviderCard.tsx'
+import { SchoolAccountCard } from './SchoolAccountCard.tsx'
 import { deriveKeyRef, PI_AI_ADAPTER_NS, PI_AI_PROFILE_PATH, protocolChoices, providerUsable, reasoningLevelChoices } from './store.ts'
 import type { ModelsSettingsStore, ProviderRow } from './store.ts'
 import type { ModelsOperations } from './operations.ts'
@@ -627,6 +628,11 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
           )
         })}
       </ul>
+      {/* ShanghaiTech AI: school-account banner above the add-provider actions. */}
+      <SchoolAccountCard
+        signedIn={state.rows.some(row => row.entry.provider.startsWith('genai-') && row.configured)}
+        t={t as (key: 'schoolAccount' | 'schoolAccountNotSignedIn' | 'schoolAccountSignedIn' | 'schoolAccountHint' | 'schoolAccountLogin') => string}
+      />
       <div className={styles['addBlock']}>
         {addOpen
           && (
