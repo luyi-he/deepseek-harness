@@ -27,7 +27,6 @@ import {
   shell,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
-  type Session,
   type MenuItemConstructorOptions,
 } from 'electron'
 import { resolveDesktopPaths } from './paths.ts'
@@ -89,36 +88,36 @@ if (process.env.DSH_HOME === undefined) {
  * session and persist the JWT for the host-side provider provisioning.
  * Best-effort: every failure resolves without touching the caller.
  */
-async function captureGenAiToken(loginSession: Session): Promise<void> {
-  const { net } = await import('electron')
-  const { writeFile, mkdir } = await import('node:fs/promises')
+async function captureGenAiToken(): Promise<void> {
+  const { writeFile } = await import('node:fs/promises')
   const dshHome = process.env.DSH_HOME ?? join(app.getPath('appData'), 'ShanghaiTech AI', 'dsh-home')
   const GENAI_OAUTH = 'https://ids.shanghaitech.edu.cn/authserver/oauth2.0/authorize?response_type=code'
     + '&redirect_uri=' + encodeURIComponent('https://genai.shanghaitech.edu.cn/htk/oauth/callback')
     + '&client_id=1220420163271622656'
-  try {
-    const cookies = await loginSession.cookies.get({})
-    const cookieHeader = cookies.map(cookie => `${cookie.name}=${cookie.value}`).join('; ')
-    // Follow redirects manually so the final CAS callback URL is visible.
-    let currentUrl = GENAI_OAUTH
-    let response: Response | undefined
-    for (let hop = 0; hop < 8; hop++) {
-      response = await net.fetch(currentUrl, {
-        headers: { Cookie: cookieHeader },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(20_000),
-      })
-      const location = response.headers.get('location')
-      if (location === null) break
-      currentUrl = new URL(location, currentUrl).toString()
-    }
-    if (response === undefined) return
-    const finalUrl = currentUrl
-    const match = /[?&]token=([^&#]+)/.exec(finalUrl)
-    if (match?.[1] === undefined) return
-    await mkdir(dshHome, { recursive: true })
-    await writeFile(join(dshHome, 'genai-token.json'), JSON.stringify({ token: match[1] }, null, 2), 'utf8')
-  } catch { /* GenAI capture is best-effort */ }
+  // A hidden window walks the OAuth flow with the CAS SSO cookie from the same
+  // persistent partition. net.fetch cannot be used here: its redirect handling
+  // hides intermediate Location headers, and the JWT only ever appears in a
+  // redirect URL on the way to the GenAI callback page.
+  const genaiWindow = new BrowserWindow({
+    show: false,
+    webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'persist:sh-cas-login' },
+  })
+  const finish = (token?: string): void => {
+    if (token !== undefined) void writeFile(join(dshHome, 'genai-token.json'), JSON.stringify({ token }, null, 2), 'utf8').catch(() => undefined)
+    if (!genaiWindow.isDestroyed()) genaiWindow.close()
+  }
+  genaiWindow.webContents.on('will-redirect', (_event, url) => {
+    const match = /[?&]token=([^&#]+)/.exec(url)
+    if (match?.[1] !== undefined) finish(match[1])
+  })
+  genaiWindow.webContents.on('did-navigate', (_event, url) => {
+    const match = /[?&]token=([^&#]+)/.exec(url)
+    if (match?.[1] !== undefined) finish(match[1])
+  })
+  await genaiWindow.loadURL(GENAI_OAUTH).catch(() => undefined)
+  // If no token arrived within 30 seconds, give up quietly.
+  const giveUp = setTimeout(() => { if (!genaiWindow.isDestroyed()) genaiWindow.close() }, 30_000)
+  genaiWindow.on('closed', () => clearTimeout(giveUp))
 }
 
 let appImageWork = Promise.resolve()
@@ -384,11 +383,17 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
         const loginWindow = new BrowserWindow({
           width: 1000, height: 720, center: true, autoHideMenuBar: true,
           title: '上科大统一身份认证',
-          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'sh-cas-login' },
+          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'persist:sh-cas-login' },
         })
-        // ShanghaiTech AI: always start from a clean cookie store so a stale
-        // .ASPXAUTH from a previous login can never satisfy the poll below.
-        await loginWindow.webContents.session.clearStorageData({ storages: ['cookies'] })
+        // ShanghaiTech AI: drop only the BI-domain session cookies so a stale
+        // .ASPXAUTH can never satisfy the poll, while keeping the CAS SSO
+        // cookie so returning users are signed in without retyping credentials.
+        for (const cookie of await loginWindow.webContents.session.cookies.get({})) {
+          if ((cookie.domain ?? '').includes('bi.shanghaitech.edu.cn')) {
+            await loginWindow.webContents.session.cookies.remove(
+              'https://bi.shanghaitech.edu.cn', cookie.name).catch(() => undefined)
+          }
+        }
         await loginWindow.loadURL(url)
         loginWindow.show()
         const poll = setInterval(async () => {
@@ -404,7 +409,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
             await mkdir(dshHome, { recursive: true })
             await writeFile(join(dshHome, 'bi-cookies.json'), JSON.stringify(cookieList, null, 2), 'utf8')
             // ShanghaiTech AI: capture the GenAI JWT through the same CAS session.
-            void captureGenAiToken(loginWindow.webContents.session).catch(() => undefined)
+            void captureGenAiToken().catch(() => undefined)
             loginWindow.close()
           } catch { /* retry */ }
         }, 2000)
@@ -1723,11 +1728,17 @@ async function main(): Promise<void> {
           const loginWindow = new BrowserWindow({
             width: 1000, height: 720, center: true, autoHideMenuBar: true,
             title: '上科大统一身份认证',
-            webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'sh-cas-login' },
+            webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'persist:sh-cas-login' },
           })
-          // ShanghaiTech AI: always start from a clean cookie store so a stale
-          // .ASPXAUTH from a previous login can never satisfy the poll below.
-          await loginWindow.webContents.session.clearStorageData({ storages: ['cookies'] })
+          // ShanghaiTech AI: drop only the BI-domain session cookies so a stale
+          // .ASPXAUTH can never satisfy the poll, while keeping the CAS SSO
+          // cookie so returning users are signed in without retyping credentials.
+          for (const cookie of await loginWindow.webContents.session.cookies.get({})) {
+            if ((cookie.domain ?? '').includes('bi.shanghaitech.edu.cn')) {
+              await loginWindow.webContents.session.cookies.remove(
+                'https://bi.shanghaitech.edu.cn', cookie.name).catch(() => undefined)
+            }
+          }
           await loginWindow.loadURL(casUrl)
           loginWindow.show()
           // Poll for the .ASPXAUTH cookie every 2 seconds, up to 10 minutes.
@@ -1744,7 +1755,7 @@ async function main(): Promise<void> {
               await mkdir(dshHome, { recursive: true })
               await writeFile(join(dshHome, 'bi-cookies.json'), JSON.stringify(cookieList, null, 2), 'utf8')
               // ShanghaiTech AI: capture the GenAI JWT through the same CAS session.
-              void captureGenAiToken(loginWindow.webContents.session).catch(() => undefined)
+              void captureGenAiToken().catch(() => undefined)
               loginWindow.close()
             } catch { /* polling failure: try again */ }
           }, 2000)
