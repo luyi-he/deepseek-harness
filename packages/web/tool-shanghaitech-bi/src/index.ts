@@ -503,14 +503,20 @@ async function deleteCookieFile(): Promise<void> {
 // GenAI platform provider provisioning
 // ---------------------------------------------------------------------------
 
-/** One enabled API key row from the GenAI management API. */
-interface GenAiKeyRecord {
+/** One API key from the GenAI gateway summary (full appKey, bound modelId). */
+interface GenAiKeySummary {
+  id?: unknown
   appKey?: unknown
-  modelAiType?: unknown
+  modelId?: unknown
+  keyName?: unknown
   status?: unknown
-  quota?: unknown
-  usedQuota?: unknown
-  remainingQuota?: unknown
+}
+
+/** One usable model from the GenAI effective catalog. */
+interface GenAiModelEntry {
+  modelId?: unknown
+  modelCode?: unknown
+  modelName?: unknown
 }
 
 /** Loose views of the settings and credential seams, resolved at runtime. */
@@ -521,14 +527,9 @@ interface CredentialProviderLike {
   set(ref: string, value: string): Promise<void>
 }
 
-/** The model identifier the GenAI gateway expects for one key. */
-function genAiGatewayModel(modelAiType: string): string {
-  return modelAiType.toLowerCase().startsWith('glm') ? 'glm-chat' : modelAiType
-}
-
 /** Route id usable as a settings key: lowercase hyphenated, letter-led. */
-function genAiRouteId(modelAiType: string): string {
-  const stem = modelAiType.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+function genAiRouteId(modelCode: string): string {
+  const stem = modelCode.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
   return stem.length === 0 || /^[0-9]/.test(stem) ? `genai-${stem || 'model'}` : `genai-${stem}`
 }
 
@@ -537,16 +538,21 @@ function genAiCredentialRef(routeId: string): string {
   return `GENAI_${routeId.replace(/-/g, '_').toUpperCase()}_API_KEY`
 }
 
+/** GenAI headers with the JWT from the desktop login capture. */
+function genAiHeaders(token: string): Record<string, string> {
+  return { 'X-Access-Token': token, 'User-Agent': USER_AGENT }
+}
+
 /**
- * Fetch the account’s enabled GenAI keys and register one provider route per
- * model through the settings and credential seams. A missing or dead token
- * skips silently; existing routes with the same key are left untouched.
+ * Provision school GenAI models: read the captured JWT, fetch the account's
+ * API keys (each bound to one model via modelId) plus the effective model
+ * catalog, then register one llm-pi-ai provider route per key through the
+ * settings and credential seams.
  */
 interface GenAiLogger {
   info(message: string, ...args: unknown[]): void
   warn(message: string, ...args: unknown[]): void
 }
-
 async function configureGenAiProviders(ctx: Context, logger: GenAiLogger): Promise<void> {
   const settings = (ctx as unknown as { settings?: SettingsFormsLike }).settings
   const credentials = (ctx as unknown as { credentials?: CredentialProviderLike }).credentials
@@ -563,70 +569,97 @@ async function configureGenAiProviders(ctx: Context, logger: GenAiLogger): Promi
     return // No GenAI token captured: the login window flow did not produce one.
   }
   if (token.length === 0) return
-  let records: GenAiKeyRecord[]
+  let keys: GenAiKeySummary[]
+  let models: GenAiModelEntry[]
   try {
-    const res = await fetch(`${GENAI_BASE}/htk/ai-third-price/list?pageNo=1&pageSize=200`, {
-      headers: { 'X-Access-Token': token, 'User-Agent': USER_AGENT },
+    const summary = await fetch(`${GENAI_BASE}/htk/ai-api-gateway/my/summary`, {
+      headers: genAiHeaders(token),
       signal: AbortSignal.timeout(20_000),
     })
-    if (!res.ok) {
-      logger.warn('genai: key list HTTP %d; skipping provider provisioning', res.status)
+    if (!summary.ok) {
+      logger.warn('genai: key summary HTTP %d; skipping provider provisioning', summary.status)
       return
     }
-    const body = await res.json() as { result?: { records?: GenAiKeyRecord[] } }
-    records = body.result?.records ?? []
+    const keysBody = await summary.json() as { result?: { keys?: GenAiKeySummary[] } }
+    keys = keysBody.result?.keys ?? []
+    const effective = await fetch(`${GENAI_BASE}/htk/ai-api-gateway/my/effective`, {
+      headers: genAiHeaders(token),
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (!effective.ok) {
+      logger.warn('genai: effective models HTTP %d; skipping provider provisioning', effective.status)
+      return
+    }
+    const effBody = await effective.json() as {
+      result?: { freeModels?: GenAiModelEntry[]; projectModels?: { models?: GenAiModelEntry[] }[] }
+    }
+    models = [
+      ...(effBody.result?.freeModels ?? []),
+      ...(effBody.result?.projectModels ?? []).flatMap(group => group.models ?? []),
+    ]
   } catch (error) {
-    logger.warn('genai: key list fetch failed: %o', error)
+    logger.warn('genai: key summary fetch failed: %o', error)
     return
   }
-  // One route per model; when several keys share a model, prefer the largest remaining quota.
-  const best = new Map<string, { record: GenAiKeyRecord; remaining: number }>()
-  for (const record of records) {
-    if (String(record.status ?? '') !== '1') continue
-    const appKey = typeof record.appKey === 'string' ? record.appKey : ''
-    const modelAiType = typeof record.modelAiType === 'string' ? record.modelAiType : ''
-    if (appKey.length === 0 || modelAiType.length === 0) continue
-    const quota = typeof record.quota === 'number' ? record.quota : 0
-    const used = typeof record.usedQuota === 'number' ? record.usedQuota : 0
-    const remaining = typeof record.remainingQuota === 'number' ? record.remainingQuota : quota - used
-    const existing = best.get(modelAiType)
-    if (existing === undefined || remaining > existing.remaining) best.set(modelAiType, { record, remaining })
+  const modelCodeById = new Map<string, { code: string; name: string }>()
+  for (const model of models) {
+    if (typeof model.modelId !== 'string' || typeof model.modelCode !== 'string') continue
+    if (!modelCodeById.has(model.modelId)) {
+      modelCodeById.set(model.modelId, {
+        code: model.modelCode,
+        name: typeof model.modelName === 'string' ? model.modelName : model.modelCode,
+      })
+    }
   }
-  if (best.size === 0) {
-    logger.warn('genai: no enabled API keys on the account; skipping provider provisioning')
+  // One route per key, keyed by bound model; on conflicts the first enabled key wins.
+  const planned = new Map<string, { appKey: string; modelCode: string; modelName: string; keyName: string }>()
+  for (const key of keys) {
+    if (String(key.status ?? '') !== '1') continue
+    const appKey = typeof key.appKey === 'string' ? key.appKey : ''
+    const modelId = typeof key.modelId === 'string' ? key.modelId : ''
+    const bound = modelCodeById.get(modelId)
+    if (appKey.length === 0 || bound === undefined) continue
+    const routeId = genAiRouteId(bound.code)
+    if (!planned.has(routeId)) {
+      planned.set(routeId, {
+        appKey,
+        modelCode: bound.code,
+        modelName: bound.name,
+        keyName: typeof key.keyName === 'string' ? key.keyName : routeId,
+      })
+    }
+  }
+  if (planned.size === 0) {
+    logger.warn('genai: no enabled API keys with usable models; skipping provider provisioning')
     return
   }
   // Skip the whole write when every key is unchanged since the last run.
   const desired: Record<string, string> = {}
-  for (const [modelAiType, { record }] of best) {
-    desired[genAiRouteId(modelAiType)] = String(record.appKey ?? '')
-  }
+  for (const [routeId, plan] of planned) desired[routeId] = plan.appKey
   try {
     const previous = JSON.parse(await readFile(GENAI_PROVIDERS_PATH, 'utf8')) as Record<string, string>
     const unchanged = Object.keys(desired).length === Object.keys(previous).length
       && Object.keys(desired).every(route => previous[route] === desired[route])
     if (unchanged) return
   } catch { /* first run or unreadable manifest: proceed with writes */ }
-  for (const [modelAiType, { record }] of best) {
-    const appKey = String(record.appKey ?? '')
-    const routeId = genAiRouteId(modelAiType)
+  for (const [routeId, plan] of planned) {
     const credRef = genAiCredentialRef(routeId)
     const profile = {
-      displayName: `上科大 GenAI ${modelAiType}`,
+      displayName: `上科大 GenAI ${plan.modelName}`,
       apiKeyEnv: credRef,
       api: 'openai-completions',
       baseURL: GENAI_API_BASE,
       models: [{
-        id: genAiGatewayModel(modelAiType),
-        name: modelAiType,
+        id: plan.modelCode,
+        name: plan.modelName,
         contextWindow: 500_000,
         input: ['text', 'image'],
       }],
     }
     try {
       await settings.update('llm-pi-ai', { providers: { [routeId]: profile } })
-      await credentials.set(credRef, appKey)
-      logger.info('genai: provider route %s configured for model %s', routeId, modelAiType)
+      await credentials.set(credRef, plan.appKey)
+      logger.info('genai: provider route %s configured for model %s', routeId, plan.modelCode)
     } catch (error) {
       logger.warn('genai: failed to configure route %s: %o', routeId, error)
     }
